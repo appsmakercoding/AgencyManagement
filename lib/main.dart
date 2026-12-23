@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import 'package:file_selector/file_selector.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const blue = Color(0xFF0B2A5B), gold = Color(0xFFD9A62E);
@@ -26,7 +28,9 @@ Map<String, Map> rows(Map a, String month) {
   final saved = (a['months'][month] ?? {}) as Map;
   final out = <String, Map>{};
   for (final m in a['members']) {
-    out[m['id']] = saved[m['id']] ?? {'name': m['name'], 'phone': m['phone'], 'method': m['method'], 'manual': false, 'works': [], 'fixed': m['fixed'], 'paid': false};
+    final old = saved[m['id']];
+    if (old != null && old['paid'] != true) { for (final k in ['name', 'phone', 'method', 'code']) { old[k] = m[k]; } }
+    out[m['id']] = old ?? {'name': m['name'], 'code': m['code'], 'phone': m['phone'], 'method': m['method'], 'manual': false, 'works': [], 'fixed': m['fixed'], 'paid': false};
   }
   saved.forEach((k, v) => out.putIfAbsent(k, () => v));
   return out;
@@ -47,6 +51,11 @@ Future<void> main() async {
     home: const Home()));
 }
 
+void toast(BuildContext c, String m) => ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m)));
+Future<void> copy(BuildContext c, String v) async { await Clipboard.setData(ClipboardData(text: v)); if (c.mounted) toast(c, 'কপি হয়েছে: $v'); }
+String label(Map e) => '${e['code'] ?? ''}'.isEmpty ? '${e['name']}' : '${e['name']} (${e['code']})';
+bool usedTrx(String t) => (db['agencies'] as List).any((a) => (a['months'] as Map).values.any((m) => (m as Map).values.any((e) => e['paid'] == true && '${e['trx']}'.toLowerCase() == t.toLowerCase())));
+
 Future<List<String>?> form(BuildContext c, String title, List<String> labels, [List? init]) {
   final t = List.generate(labels.length, (i) => TextEditingController(text: '${init?[i] ?? ''}'));
   return showDialog<List<String>>(context: c, builder: (c) => AlertDialog(
@@ -63,6 +72,17 @@ Future<bool> sure(BuildContext c, String q) async => await showDialog<bool>(cont
 class Home extends StatefulWidget { const Home({super.key}); @override State<Home> createState() => _Home(); }
 class _Home extends State<Home> {
   Future<void> done() async { await save(); setState(() {}); }
+  Future<void> agency([Map? a]) async {
+    final r = await form(context, 'এজেন্সি', ['এজেন্সির নাম', 'এজেন্সি কোড'], a == null ? null : [a['name'], a['code']]);
+    if (r == null || !mounted) return;
+    final list = db['agencies'] as List;
+    if (r[0].isEmpty || r[1].isEmpty) return toast(context, 'নাম ও কোড দুটোই দিন');
+    if (list.any((x) => x != a && x['code'] == r[1])) return toast(context, 'এই কোড আগে ব্যবহার হয়েছে');
+    if (a == null) { list.add({'id': uid(), 'name': r[0], 'code': r[1], 'members': [], 'rates': [], 'months': {}}); }
+    else { a['name'] = r[0]; a['code'] = r[1]; }
+    await done();
+  }
+
   @override
   Widget build(BuildContext context) {
     final list = db['agencies'] as List;
@@ -70,25 +90,25 @@ class _Home extends State<Home> {
       appBar: AppBar(title: const Text('Agency Management'), actions: [PopupMenuButton<int>(
         onSelected: (v) async {
           if (v == 0) {
-            await Clipboard.setData(ClipboardData(text: jsonEncode(db)));
+            final name = 'agency_backup_${DateTime.now().toString().substring(0, 10)}.json';
+            await SharePlus.instance.share(ShareParams(files: [XFile.fromData(utf8.encode(jsonEncode(db)), mimeType: 'application/json')], fileNameOverrides: [name]));
+          } else if (v == 1) {
+            final f = await openFile();
+            if (f == null || !context.mounted || !await sure(context, 'বর্তমান ডেটা মুছে ব্যাকআপ ফিরিয়ে আনবেন?')) return;
+            try { final d = jsonDecode(await f.readAsString()); if (d['agencies'] is! List) throw 'x'; db = d; await done(); }
+            catch (_) { if (context.mounted) toast(context, 'ব্যাকআপ ফাইল সঠিক নয়'); }
           } else {
-            final r = await form(context, 'ব্যাকআপ পেস্ট করুন (বর্তমান ডেটা মুছে যাবে)', ['ব্যাকআপ লেখা']);
-            if (r == null) return;
-            try { final d = jsonDecode(r[0]); if (d['agencies'] is List) { db = d; await done(); } } catch (_) {
-              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('ব্যাকআপ সঠিক নয়')));
-            }
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => const Summary()));
           }
         },
-        itemBuilder: (_) => const [PopupMenuItem(value: 0, child: Text('ব্যাকআপ কপি')), PopupMenuItem(value: 1, child: Text('রিস্টোর'))])]),
-      floatingActionButton: FloatingActionButton.extended(icon: const Icon(Icons.add_business), label: const Text('এজেন্সি'), onPressed: () async {
-        final r = await form(context, 'নতুন এজেন্সি', ['নাম']);
-        if (r != null && r[0].isNotEmpty) { list.add({'id': uid(), 'name': r[0], 'members': [], 'rates': [], 'months': {}}); await done(); }
-      }),
+        itemBuilder: (_) => const [PopupMenuItem(value: 2, child: Text('মাসিক সারাংশ')), PopupMenuItem(value: 0, child: Text('ব্যাকআপ ফাইল পাঠান')), PopupMenuItem(value: 1, child: Text('ফাইল থেকে রিস্টোর'))])]),
+      floatingActionButton: FloatingActionButton.extended(icon: const Icon(Icons.add_business), label: const Text('এজেন্সি'), onPressed: agency),
       body: ListView(padding: const EdgeInsets.all(12), children: [
         Image.asset('assets/icon.png', height: 110),
         Center(child: Text('মোট এজেন্সি: ${list.length}  •  সদস্য: ${list.fold<int>(0, (s, a) => s + (a['members'] as List).length)}')),
         for (final a in list) Card(child: ListTile(
-          leading: const Icon(Icons.business, color: gold), title: Text(a['name']), subtitle: Text('${a['members'].length} জন সদস্য'),
+          leading: const Icon(Icons.business, color: gold), title: Text(a['name']), subtitle: Text('কোড: ${a['code'] ?? '-'}  •  ${a['members'].length} জন সদস্য'),
+          trailing: IconButton(icon: const Icon(Icons.edit), onPressed: () => agency(a)),
           onTap: () async { await Navigator.push(context, MaterialPageRoute(builder: (_) => Agency(a))); setState(() {}); },
           onLongPress: () async { if (await sure(context, '${a['name']} ও তার সব হিসাব মুছবেন?')) { list.remove(a); await done(); } })),
       ]));
@@ -102,12 +122,29 @@ class _Agency extends State<Agency> {
   Future<void> done() async { await save(); setState(() {}); }
 
   Future<void> member([Map? m]) async {
-    final r = await form(context, 'সদস্য', ['নাম', 'মোবাইল নম্বর', 'মাধ্যম (বিকাশ/নগদ)', 'নির্দিষ্ট বেতন (না থাকলে ০)'],
-        m == null ? ['', '', 'বিকাশ', '0'] : [m['name'], m['phone'], m['method'], m['fixed']]);
+    final r = await form(context, 'সদস্য', ['নাম', 'সদস্য কোড', 'মোবাইল নম্বর', 'মাধ্যম (বিকাশ/নগদ)', 'নির্দিষ্ট বেতন (না থাকলে ০)'],
+        m == null ? ['', '', '', 'বিকাশ', '0'] : [m['name'], m['code'], m['phone'], m['method'], m['fixed']]);
     if (r == null || r[0].isEmpty) return;
-    final data = {'name': r[0], 'phone': r[1], 'method': r[2], 'fixed': r[3]};
+    final data = {'name': r[0], 'code': r[1], 'phone': r[2], 'method': r[3], 'fixed': r[4]};
     if (m == null) { widget.a['members'].add({'id': uid(), ...data}); } else { m.addAll(data); }
     await done();
+  }
+
+  Future<void> open(String id) async {
+    String? next = id;
+    while (next != null && mounted) {
+      final current = next;
+      final ok = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => Entry(widget.a, month, current, jsonDecode(jsonEncode(rows(widget.a, month)[current])))));
+      if (!mounted) return;
+      setState(() {});
+      next = null;
+      if (ok == true) {
+        final all = rows(widget.a, month);
+        final keys = all.keys.toList();
+        final i = keys.indexOf(current);
+        for (final k in [...keys.skip(i + 1), ...keys.take(i)]) { if (all[k]!['paid'] != true) { next = k; break; } }
+      }
+    }
   }
 
   @override
@@ -125,13 +162,13 @@ class _Agency extends State<Agency> {
           IconButton(icon: const Icon(Icons.chevron_right), onPressed: () => setState(() => d = DateTime(d.year, d.month + 1)))]),
         Card(child: ListTile(title: Text('মোট: ${tk(sum)}'), subtitle: Text('পরিশোধিত: ${tk(paid)}   বাকি: ${tk(sum - paid)}'))),
         Wrap(spacing: 8, children: [
-          FilledButton(onPressed: () => makePdf(a['name'], month, all.values.toList(), false), child: const Text('প্রাথমিক PDF')),
-          FilledButton(onPressed: () => makePdf(a['name'], month, all.values.toList(), true), child: const Text('পেইড PDF'))]),
+          FilledButton(onPressed: () => makePdf(a['name'], '${a['code'] ?? '-'}', month, all.values.toList(), false), child: const Text('প্রাথমিক PDF')),
+          FilledButton(onPressed: () => makePdf(a['name'], '${a['code'] ?? '-'}', month, all.values.toList(), true), child: const Text('পেইড PDF'))]),
         for (final id in all.keys) Card(child: ListTile(
-          title: Text(all[id]!['name']),
+          title: Text(label(all[id]!)),
           subtitle: Text('${all[id]!['method']}: ${all[id]!['phone']}\n${all[id]!['paid'] == true ? '✅ পেইড' : '⏳ বাকি'}'),
           trailing: Text(tk(total(all[id]!)), style: const TextStyle(fontSize: 16)),
-          onTap: () async { await Navigator.push(context, MaterialPageRoute(builder: (_) => Entry(a, month, id, jsonDecode(jsonEncode(all[id]))))); setState(() {}); },
+          onTap: () => open(id),
           onLongPress: () async {
             final found = (a['members'] as List).where((m) => m['id'] == id);
             if (found.isEmpty) return;
@@ -175,8 +212,13 @@ class _Entry extends State<Entry> {
   Widget build(BuildContext context) {
     final locked = e['paid'] == true, manual = e['manual'] == true;
     return Scaffold(
-      appBar: AppBar(title: Text('${e['name']} • ${widget.month}')),
+      appBar: AppBar(title: Text('${label(e)} • ${widget.month}')),
       body: ListView(padding: const EdgeInsets.all(16), children: [
+        Card(child: Column(children: [
+          ListTile(title: Text(label(e)), subtitle: Text('${e['method']}: ${e['phone']}'),
+            trailing: IconButton(icon: const Icon(Icons.copy), tooltip: 'নম্বর কপি', onPressed: () => copy(context, '${e['phone']}'))),
+          TextButton.icon(icon: const Icon(Icons.copy), label: Text('টাকার পরিমাণ কপি: ${tk(total(e))}'), onPressed: () => copy(context, tk(total(e)).substring(1))),
+        ])),
         if (locked) ...[
           Text('✅ পেইড (লক করা)\nপরিমাণ: ${tk(total(e))}\nTrxID: ${e['trx']}\nতারিখ: ${e['date']}'),
           TextButton(onPressed: () async { if (await sure(context, 'পেইড বাতিল করবেন?')) { setState(() => e['paid'] = false); await store(); } }, child: const Text('পেইড বাতিল')),
@@ -197,12 +239,19 @@ class _Entry extends State<Entry> {
           Text('মোট প্রাপ্য: ${tk(total(e))}', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
           FilledButton(onPressed: () async { await store(); if (context.mounted) Navigator.pop(context); }, child: const Text('সেভ করুন')),
           OutlinedButton(onPressed: () async {
-            if (total(e) <= 0) return;
-            final r = await form(context, '${tk(total(e))} পেইড করবেন?', ['TrxID', 'তারিখ'], ['', DateTime.now().toString().substring(0, 10)]);
-            if (r == null) return;
-            e.addAll({'paid': true, 'trx': r[0], 'date': r[1]});
+            if (total(e) <= 0) return toast(context, 'আগে টাকার পরিমাণ দিন');
             await store();
-            setState(() {});
+            if (!context.mounted) return;
+            final r = await form(context, '${e['phone']} নম্বরে ${tk(total(e))}', ['Transaction ID', 'তারিখ'], ['', DateTime.now().toString().substring(0, 10)]);
+            if (r == null || !context.mounted) return;
+            if (r[0].isEmpty) return toast(context, 'Transaction ID দিন');
+            if (usedTrx(r[0])) return toast(context, 'এই Transaction ID আগে ব্যবহার হয়েছে');
+            // assign one by one: addAll with a mixed map throws a type error
+            e['paid'] = true;
+            e['trx'] = r[0];
+            e['date'] = r[1];
+            await store();
+            if (context.mounted) Navigator.pop(context, true);
           }, child: const Text('পেইড হিসেবে চিহ্নিত করুন')),
         ],
       ]));
@@ -210,25 +259,18 @@ class _Entry extends State<Entry> {
 }
 
 // Drawn with Flutter's text engine so that Bangla renders correctly.
-Future<void> makePdf(String agency, String month, List<Map> list, bool paid) async {
+Future<void> makePdf(String agency, String code, String month, List<Map> list, bool paid) async {
   const w = 1240.0, h = 1754.0;
   final blocks = <(String, double, bool)>[];
-  double sum = 0, due = 0;
+  double sum = 0;
   var n = 0;
-  for (final e in list.where((e) => total(e) > 0)) {
-    final isPaid = e['paid'] == true;
-    if (paid && !isPaid) { due += total(e); continue; }
+  for (final e in list.where((e) => total(e) > 0 && (!paid || e['paid'] == true))) {
     sum += total(e);
-    var s = '${++n}. ${e['name']} — ${tk(total(e))}\n${e['method']}: ${e['phone']}';
-    if (e['manual'] != true) {
-      for (final x in e['works']) { s += '\n• ${x['n']}: ${x['r']}${x['p'] == true ? '%' : ''} × ${x['q']} = ${tk(work(x))}'; }
-      s += '\nবেতন ${tk(num_(e['fixed']))} | বোনাস ${tk(num_(e['bonus']))} | অগ্রিম ${tk(num_(e['adv']))} | কর্তন ${tk(num_(e['cut']))}';
-    }
-    if ('${e['note'] ?? ''}'.isNotEmpty) s += '\nনোট: ${e['note']}';
-    if (paid) s += '\nTrxID: ${e['trx']} | তারিখ: ${e['date']}';
-    blocks.add((s, 26, false));
+    var s = '${++n}. ${label(e)} — ${tk(total(e))}';
+    if (paid) s += '\nTransaction ID: ${e['trx']}';
+    blocks.add((s, 28, false));
   }
-  blocks.add(('${paid ? 'মোট পরিশোধিত' : 'সর্বমোট প্রাপ্য'}: ${tk(sum)}${paid ? '\nবাকি: ${tk(due)}' : ''}', 34, true));
+  blocks.add(('${paid ? 'সর্বমোট পরিশোধিত' : 'সর্বমোট প্রাপ্য'}: ${tk(sum)}', 34, true));
   final doc = pw.Document();
   late ui.PictureRecorder rec;
   late Canvas cv;
@@ -241,7 +283,7 @@ Future<void> makePdf(String agency, String month, List<Map> list, bool paid) asy
   void start() {
     rec = ui.PictureRecorder();
     cv = Canvas(rec)..drawColor(Colors.white, BlendMode.src);
-    y = 60 + text('$agency\nমাস: $month\n${paid ? 'পরিশোধিত হিসাব' : 'প্রাথমিক হিসাব (পরিশোধিত নয়)'}', 36, true, 60) + 30;
+    y = 60 + text('$agency\nএজেন্সি কোড: $code\nমাস: $month\n${paid ? 'চূড়ান্ত পরিশোধিত হিসাব' : 'প্রাথমিক হিসাব'}', 36, true, 60) + 30;
   }
   Future<void> end() async {
     text('Powered by Hasan', 22, false, h - 60);
@@ -263,4 +305,29 @@ Future<void> makePdf(String agency, String month, List<Map> list, bool paid) asy
   }
   await end();
   await Printing.sharePdf(bytes: await doc.save(), filename: '${agency}_${month}_${paid ? 'paid' : 'draft'}.pdf');
+}
+
+class Summary extends StatefulWidget { const Summary({super.key}); @override State<Summary> createState() => _Summary(); }
+class _Summary extends State<Summary> {
+  DateTime d = DateTime.now();
+  @override
+  Widget build(BuildContext context) {
+    final month = '${d.year}-${d.month.toString().padLeft(2, '0')}';
+    double sum = 0, paid = 0;
+    final cards = <Widget>[];
+    for (final a in db['agencies']) {
+      double t = 0, p = 0;
+      for (final e in rows(a, month).values) { t += total(e); if (e['paid'] == true) p += total(e); }
+      sum += t; paid += p;
+      cards.add(Card(child: ListTile(title: Text('${a['name']} (${a['code'] ?? '-'})'), subtitle: Text('মোট ${tk(t)}\nপরিশোধিত ${tk(p)}   বাকি ${tk(t - p)}'))));
+    }
+    return Scaffold(appBar: AppBar(title: const Text('মাসিক সারাংশ')), body: ListView(padding: const EdgeInsets.all(12), children: [
+      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        IconButton(icon: const Icon(Icons.chevron_left), onPressed: () => setState(() => d = DateTime(d.year, d.month - 1))),
+        Text('মাস: $month'),
+        IconButton(icon: const Icon(Icons.chevron_right), onPressed: () => setState(() => d = DateTime(d.year, d.month + 1)))]),
+      Text('সব এজেন্সি: ${tk(sum)}\nপরিশোধিত: ${tk(paid)}   বাকি: ${tk(sum - paid)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+      ...cards,
+    ]));
+  }
 }
