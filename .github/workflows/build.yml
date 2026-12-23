@@ -5,7 +5,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -o agency_app.zip
+      - name: Arrange files
+        run: |
+          if [ -f agency_app.zip ]; then unzip -o agency_app.zip; fi
+          mkdir -p lib assets ci
+          if [ -f main.dart ]; then mv main.dart lib/; fi
+          if [ -f icon.png ]; then mv icon.png assets/; fi
+          if [ -f debug.keystore ]; then mv debug.keystore ci/; fi
+          ls pubspec.yaml lib/main.dart assets/icon.png ci/debug.keystore
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - uses: subosito/flutter-action@v2
