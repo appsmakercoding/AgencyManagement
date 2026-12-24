@@ -1,4 +1,6 @@
+// APPVER 6
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +10,7 @@ import 'package:printing/printing.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:excel/excel.dart' as xl;
 import 'package:shared_preferences/shared_preferences.dart';
 
 const blue = Color(0xFF0B2A5B), gold = Color(0xFFD9A62E);
@@ -217,7 +220,7 @@ class _Agency extends State<Agency> {
     return Scaffold(
       appBar: AppBar(title: Text(a['name']), actions: [
         IconButton(icon: const Icon(Icons.table_view), tooltip: 'Excel রিপোর্ট', onPressed: () => exportCsv(a, month)),
-        IconButton(icon: const Icon(Icons.upload_file), tooltip: 'সদস্য আমদানি', onPressed: () async { await importCsv(context, a); if (mounted) setState(() {}); }),IconButton(icon: const Icon(Icons.price_change), tooltip: 'কাজ ও রেট',
+        IconButton(icon: const Icon(Icons.upload_file), tooltip: 'সদস্য আমদানি', onPressed: () async { await importCsv(context, a, month); if (mounted) setState(() {}); }),IconButton(icon: const Icon(Icons.price_change), tooltip: 'কাজ ও রেট',
           onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => Rates(a))))]),
       floatingActionButton: FloatingActionButton(onPressed: member, child: const Icon(Icons.person_add)),
       body: ListView(padding: const EdgeInsets.fromLTRB(12, 12, 12, 90), children: [
@@ -488,6 +491,7 @@ class _Summary extends State<Summary> {
         Text('মাস: $month'),
         IconButton(icon: const Icon(Icons.chevron_right), onPressed: () => setState(() => d = DateTime(d.year, d.month + 1)))]),
       Text('সব এজেন্সি: ${tk(sum)}\nপরিশোধিত: ${tk(paid)}   বাকি: ${tk(sum - paid)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+      FilledButton.icon(icon: const Icon(Icons.admin_panel_settings), label: const Text('অ্যাডমিন PDF'), onPressed: () => adminPdf(month)),
       ...cards,
     ]));
   }
@@ -545,25 +549,96 @@ List<List<String>> parseCsv(String s) {
   return out;
 }
 
-// columns: name, code, number, method, fixed salary. The first row is the heading.
-Future<void> importCsv(BuildContext c, Map a) async {
+// Salary upload for one agency and month. Columns: code, name, number, method, salary.
+Future<void> importCsv(BuildContext c, Map a, String month) async {
+  final choice = await showDialog<int>(context: c, builder: (c) => SimpleDialog(title: Text('বেতন আপলোড: $month'), children: [
+    SimpleDialogOption(onPressed: () => Navigator.pop(c, 1), child: const Text('Excel/CSV ফাইল আপলোড')),
+    SimpleDialogOption(onPressed: () => Navigator.pop(c, 2), child: const Text('নমুনা Excel ফাইল নিন'))]));
+  if (choice == 2) {
+    final book = xl.Excel.createExcel();
+    final sheet = book['Sheet1'];
+    sheet.appendRow(['সদস্য কোড', 'নাম', 'নম্বর', 'মাধ্যম', 'বেতন'].map((x) => xl.TextCellValue(x)).toList());
+    for (final m in a['members']) {
+      sheet.appendRow([m['code'], m['name'], m['phone'], m['method'], ''].map((x) => xl.TextCellValue('${x ?? ''}')).toList());
+    }
+    await SharePlus.instance.share(ShareParams(files: [XFile.fromData(Uint8List.fromList(book.encode()!), mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')], fileNameOverrides: ['salary_$month.xlsx']));
+  }
+  if (choice != 1) return;
   final f = await openFile();
-  if (f == null) return;
+  if (f == null || !c.mounted) return;
   try {
-    var added = 0, skipped = 0;
-    for (final r in parseCsv((await f.readAsString()).replaceFirst('\uFEFF', '')).skip(1)) {
-      final v = List.generate(5, (i) => i < r.length ? r[i] : '');
-      if (v[0].isEmpty) continue;
-      var phone = v[2].replaceAll(RegExp(r'[="\s-]'), '');
+    final bytes = await f.readAsBytes();
+    final List<List<String>> data = bytes.length > 1 && bytes[0] == 0x50 && bytes[1] == 0x4B
+        ? xl.Excel.decodeBytes(bytes).tables.values.first.rows.map((r) => r.map((x) => '${x?.value ?? ''}'.trim()).toList()).toList()
+        : parseCsv(utf8.decode(bytes).replaceFirst('\uFEFF', ''));
+    final members = a['members'] as List;
+    final current = rows(a, month);
+    final found = <(Map, double)>[];
+    final errors = <String>[];
+    final seen = <String>{};
+    var fresh = 0, mismatch = 0, skipped = 0;
+    double sum = 0;
+    for (var i = 1; i < data.length; i++) {
+      final v = List.generate(5, (j) => j < data[i].length ? data[i][j] : '');
+      if (v.every((x) => x.isEmpty)) continue;
+      final code = v[0].replaceFirst(RegExp(r'\.0$'), '');
+      var phone = v[2].replaceFirst(RegExp(r'\.0$'), '').replaceAll(RegExp(r'[="\s-]'), '');
       if (phone.length == 10 && phone.startsWith('1')) phone = '0$phone';
-      final members = a['members'] as List;
-      if (members.any((m) => (v[1].isNotEmpty && m['code'] == v[1]) || (m['name'] == v[0] && m['phone'] == phone))) { skipped++; continue; }
-      members.add(<String, dynamic>{'id': '${uid()}_$added', 'name': v[0], 'code': v[1], 'phone': phone, 'method': v[3].isEmpty ? 'বিকাশ' : v[3], 'fixed': v[4]});
-      added++;
+      final amount = num_(v[4]);
+      if (code.isEmpty || !seen.add(code) || amount <= 0) { errors.add('সারি ${i + 1}: কোড বা বেতন ঠিক নেই'); continue; }
+      final old = members.where((m) => m['code'] == code);
+      Map m;
+      if (old.isEmpty) {
+        if (v[1].isEmpty || phone.isEmpty) { errors.add('সারি ${i + 1}: নতুন সদস্যের নাম ও নম্বর দিন'); continue; }
+        m = <String, dynamic>{'id': '${uid()}_$i', 'code': code, 'name': v[1], 'phone': phone, 'method': v[3].isEmpty ? 'বিকাশ' : v[3], 'fixed': '0'};
+        fresh++;
+      } else {
+        m = old.first;
+        if (current[m['id']] != null && locked(current[m['id']]!)) { skipped++; continue; }
+        if (phone.isNotEmpty && phone != '${m['phone']}') mismatch++;
+      }
+      found.add((m, amount));
+      sum += amount;
+    }
+    if (!c.mounted) return;
+    var msg = '$month মাস\n${found.length} জনের বেতন বসবে (নতুন $fresh)\nমোট ${tk(sum)}\nলক থাকায় বাদ: $skipped\nভুল সারি: ${errors.length}';
+    if (errors.isNotEmpty) msg += '\n${errors.take(5).join('\n')}';
+    if (mismatch > 0) msg += '\nসতর্কতা: $mismatch জনের নম্বর মেলেনি, অ্যাপের নম্বরই থাকবে';
+    if (!await sure(c, '$msg\n\nসেভ করবেন?')) return;
+    final saved = (a['months'] as Map).putIfAbsent(month, () => <String, dynamic>{});
+    for (final x in found) {
+      final m = x.$1;
+      if (!members.contains(m)) members.add(m);
+      final e = current[m['id']] ?? <String, dynamic>{'name': m['name'], 'code': m['code'], 'phone': m['phone'], 'method': m['method'], 'works': [], 'fixed': '0', 'paid': false};
+      e['manual'] = true;
+      e['total'] = '${x.$2}';
+      applyAdv(a, m['id'], month, e);
+      saved[m['id']] = e;
     }
     await save();
-    if (c.mounted) toast(c, '$added জন যোগ হয়েছে, $skipped জন আগে থেকেই ছিল');
   } catch (_) {
-    if (c.mounted) toast(c, 'ফাইল পড়া যায়নি। CSV UTF-8 ফাইল দিন');
+    if (c.mounted) toast(c, 'ফাইল পড়া যায়নি। নমুনা ফাইলের মতো .xlsx বা CSV UTF-8 দিন');
   }
+}
+
+Future<void> adminPdf(String month) {
+  final blocks = <(String, double, bool)>[];
+  double sum = 0, paid = 0;
+  for (final a in db['agencies']) {
+    blocks.add(('এজেন্সি: ${a['name']}  |  কোড: ${a['code'] ?? '-'}', 32, true));
+    double t = 0, p = 0;
+    var n = 0;
+    for (final e in rows(a, month).values) {
+      final total_ = total(e), got = paidAmt(e);
+      t += total_; p += got;
+      final status = total_ <= 0 ? 'হিসাব নেই' : total_ - got < 0.005 ? 'পরিশোধ' : got > 0 ? 'আংশিক পরিশোধ' : 'বাকি';
+      var s = '${++n}. ${e['name']}  |  সদস্য কোড: ${e['code'] ?? '-'}\n${e['method']}: ${e['phone']}\nবেতন ${tk(total_)}  |  পরিশোধিত ${tk(got)}  |  বাকি ${tk(total_ - got)}\nস্ট্যাটাস: $status';
+      for (final x in pays(e)) { s += '\n${tk(num_(x['amt']))}  |  TrxID: ${x['trx']}  |  তারিখ: ${x['date']}'; }
+      blocks.add((s, 25, false));
+    }
+    blocks.add(('এজেন্সি মোট ${tk(t)}  |  পরিশোধিত ${tk(p)}  |  বাকি ${tk(t - p)}', 27, true));
+    sum += t; paid += p;
+  }
+  blocks.add(('সর্বমোট ${tk(sum)}\nপরিশোধিত ${tk(paid)}\nবাকি ${tk(sum - paid)}', 34, true));
+  return renderPdf('অ্যাডমিন রিপোর্ট (গোপনীয়)\nমাস: $month', blocks, 'admin_$month.pdf');
 }
