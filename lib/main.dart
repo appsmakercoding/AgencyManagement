@@ -1,4 +1,4 @@
-// APPVER 13
+// APPVER 14
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -1064,7 +1064,7 @@ class _Lock extends State<Lock> {
     life = AppLifecycleListener(onStateChange: (state) {
       if (state == AppLifecycleState.paused) left = DateTime.now();
       if (state == AppLifecycleState.resumed && left != null) {
-        if (DateTime.now().difference(left!).inSeconds > 60) unlocked.value = false;
+        if (DateTime.now().difference(left!).inSeconds > 300) unlocked.value = false;
         left = null;
       }
     });
