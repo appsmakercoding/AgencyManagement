@@ -1,4 +1,4 @@
-// APPVER 11
+// APPVER 12
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -756,9 +756,9 @@ class _Settings extends State<Settings> {
       final time = old['time'] ?? 'কিছু নেই';
       if (upload) {
         if (!await sure(context, 'ক্লাউডে আগের ব্যাকআপ: $time\nএই ফোনের ডেটা দিয়ে বদলাবেন?')) return;
-        final time = DateTime.now().toString().substring(0, 16);
-        await call('PUT', link, {'data': jsonEncode(db), 'time': time});
-        await sp.setString('last', time);
+        final stamp = DateTime.now().toString().substring(0, 16);
+        await call('PUT', link, {'data': jsonEncode(db), 'time': stamp});
+        await sp.setString('last', stamp);
         await sp.setString('refresh', auth['refreshToken']);
       } else {
         if (old['data'] == null) throw 'ক্লাউডে কোনো ডেটা নেই';
