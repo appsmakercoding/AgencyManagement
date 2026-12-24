@@ -8,9 +8,9 @@ jobs:
       - name: Find files in any folder
         run: |
           for z in *.zip; do if [ -f "$z" ]; then unzip -oq "$z" -d "_zip/${z%.zip}"; fi; done
-          pick() { find . -type f -name "$1" -not -path './app/*' -print0 | xargs -0 -r grep -l "$2" | head -n 1; }
-          MAIN=$(pick 'main*.dart' 'importCsv')
-          SPEC=$(pick 'pubspec*.yaml' 'url_launcher')
+          newest() { find . -type f -name "$1" -not -path './app/*' -print0 | xargs -0 -r awk 'FNR==1 && /APPVER/ {print $3 "|" FILENAME}' | sort -t'|' -k1,1nr | head -n 1 | cut -d'|' -f2-; }
+          MAIN=$(newest 'main*.dart')
+          SPEC=$(newest 'pubspec*.yaml')
           ICON=$(find . -type f -name 'icon*.png' | head -n 1)
           KEY=$(find . -type f -name '*.keystore' | head -n 1)
           echo "main=$MAIN pubspec=$SPEC icon=$ICON key=$KEY"
