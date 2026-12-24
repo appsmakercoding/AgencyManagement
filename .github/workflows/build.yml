@@ -8,12 +8,9 @@ jobs:
       - name: Arrange files
         run: |
           mkdir -p lib assets ci
-          if [ -f main.dart ]; then mv main.dart lib/; fi
-          if [ -f icon.png ]; then mv icon.png assets/; fi
-          if [ -f debug.keystore ]; then mv debug.keystore ci/; fi
-          if [ -f agency_app.zip ]; then unzip -o agency_app.zip; fi
-          if [ -f agency_update.zip ]; then unzip -o agency_update.zip; fi
-          ls pubspec.yaml lib/main.dart assets/icon.png ci/debug.keystore
+          cp main.dart lib/
+          cp icon.png assets/
+          cp debug.keystore ci/
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - uses: subosito/flutter-action@v2
