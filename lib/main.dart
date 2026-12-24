@@ -1,4 +1,4 @@
-// APPVER 12
+// APPVER 13
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -88,8 +88,41 @@ List pays(Map e) => e['pays'] ?? (e['paid'] == true ? [{'amt': total(e), 'trx': 
 double paidAmt(Map e) => pays(e).fold(0.0, (s, p) => s + num_(p['amt']));
 bool locked(Map e) => e['approved'] == true || e['paid'] == true || pays(e).isNotEmpty;
 
-double advGiven(Map a, String id, [String upto = '9999-99']) => ((a['advances'] ?? []) as List)
-    .where((x) => x['id'] == id && '${x['date']}'.padRight(7).substring(0, 7).compareTo(upto) <= 0)
+const periods = {'week': '৭ দিন', 'half': '১৫ দিন', 'month': 'মাসিক', 'quarter': '৩ মাস', 'year': '১ বছর'};
+String ymd(DateTime d) => d.toString().substring(0, 10);
+String periodKey(DateTime d, String? p) {
+  if (p == 'week') return ymd(DateTime(d.year, d.month, d.day - (d.weekday - DateTime.saturday) % 7));
+  if (p == 'half') return '${ymd(d).substring(0, 7)}-H${d.day <= 15 ? 1 : 2}';
+  if (p == 'quarter') return '${d.year}-Q${(d.month - 1) ~/ 3 + 1}';
+  return p == 'year' ? '${d.year}' : ymd(d).substring(0, 7);
+}
+DateTime shift(DateTime d, String? p, int n) {
+  if (p == 'week') return DateTime(d.year, d.month, d.day + 7 * n);
+  if (p == 'half') {
+    if (n > 0) return d.day <= 15 ? DateTime(d.year, d.month, 16) : DateTime(d.year, d.month + 1, 1);
+    return d.day <= 15 ? DateTime(d.year, d.month - 1, 16) : DateTime(d.year, d.month, 1);
+  }
+  if (p == 'year') return DateTime(d.year + n);
+  return DateTime(d.year, d.month + (p == 'quarter' ? 3 : 1) * n);
+}
+// Last day of a period, used to decide which advances had been given by then.
+String periodEnd(String k) {
+  if (k.length == 4) return '$k-12-31';
+  if (k.contains('-Q')) return '${k.substring(0, 4)}-${(int.parse(k.substring(6)) * 3).toString().padLeft(2, '0')}-31';
+  if (k.contains('-H')) return '${k.substring(0, 7)}-${k.endsWith('1') ? '15' : '31'}';
+  if (k.length == 7) return '$k-31';
+  final d = DateTime.parse(k);
+  return ymd(DateTime(d.year, d.month, d.day + 6));
+}
+String periodName(String k) {
+  if (k.contains('-Q')) return '${k.substring(0, 4)} (${const ['Jan–Mar', 'Apr–Jun', 'Jul–Sep', 'Oct–Dec'][int.parse(k.substring(6)) - 1]})';
+  if (k.contains('-H')) return '${k.substring(0, 7)} (${k.endsWith('1') ? '1–15' : '16–31'})';
+  if (k.length == 10) return '$k – ${periodEnd(k)}';
+  return k;
+}
+
+double advGiven(Map a, String id, [String? upto]) => ((a['advances'] ?? []) as List)
+    .where((x) => x['id'] == id && (upto == null || '${x['date']}'.compareTo(periodEnd(upto)) <= 0))
     .fold(0.0, (s, x) => s + num_(x['amt']));
 double advUsed(Map a, String id, [String? skip]) => (a['months'] as Map).entries
     .where((m) => m.key != skip && m.value[id] != null)
@@ -175,8 +208,11 @@ class _Home extends State<Home> {
     final list = db['agencies'] as List;
     if (r[0].isEmpty || r[1].isEmpty) return toast(context, 'নাম ও কোড দুটোই দিন');
     if (list.any((x) => x != a && x['code'] == r[1])) return toast(context, 'এই কোড আগে ব্যবহার হয়েছে');
-    if (a == null) { list.add({'id': uid(), 'name': r[0], 'code': r[1], 'members': [], 'rates': [], 'months': {}}); }
-    else { a['name'] = r[0]; a['code'] = r[1]; }
+    final period = await showDialog<String>(context: context, builder: (c) => SimpleDialog(title: const Text('বেতনের মেয়াদ'), children: [
+      for (final p in periods.entries) SimpleDialogOption(onPressed: () => Navigator.pop(c, p.key), child: Text('${p.value}${(a?['period'] ?? 'month') == p.key ? '  ✓' : ''}'))]));
+    if (period == null) return;
+    if (a == null) { list.add(<String, dynamic>{'period': period, 'id': uid(), 'name': r[0], 'code': r[1], 'members': [], 'rates': [], 'months': {}}); }
+    else { a['name'] = r[0]; a['code'] = r[1]; a['period'] = period; }
     await done();
   }
 
@@ -215,14 +251,14 @@ class _Home extends State<Home> {
     final cards = <Widget>[];
     for (final a in list) {
       double t = 0, p = 0;
-      for (final e in rows(a, month).values) { t += total(e); p += paidAmt(e); }
+      for (final e in rows(a, periodKey(now, a['period'])).values) { t += total(e); p += paidAmt(e); }
       sum += t; paid += p; members += (a['members'] as List).length;
       cards.add(Card(child: InkWell(
         onTap: () async { await Navigator.push(context, MaterialPageRoute(builder: (_) => Agency(a))); setState(() {}); },
         onLongPress: () async { if (await sure(context, '${a['name']} ও তার সব হিসাব মুছবেন?')) { list.remove(a); await done(); } },
         child: Column(children: [
           ListTile(leading: const CircleAvatar(backgroundColor: blue, child: Icon(Icons.business, color: gold)),
-            title: Text(a['name']), subtitle: Text('কোড: ${a['code'] ?? '-'}  •  ${a['members'].length} জন\nপরিশোধিত ${tk(p)}  •  বাকি ${tk(t - p)}'),
+            title: Text(a['name']), subtitle: Text('${periods[a['period'] ?? 'month']}  •  কোড: ${a['code'] ?? '-'}  •  ${a['members'].length} জন\nপরিশোধিত ${tk(p)}  •  বাকি ${tk(t - p)}'),
             trailing: IconButton(icon: const Icon(Icons.edit), onPressed: () => agency(a))),
           LinearProgressIndicator(value: t > 0 ? (p / t).clamp(0.0, 1.0) : 0, color: gold, minHeight: 6),
         ]))));
@@ -234,10 +270,12 @@ class _Home extends State<Home> {
     final trend = [for (var i = 5; i >= 0; i--) DateTime(now.year, now.month - i)].map((d) {
       final k = '${d.year}-${d.month.toString().padLeft(2, '0')}';
       var v = 0.0;
-      for (final a in list) { for (final e in rows(a, k).values) { v += total(e); } }
+      for (final a in list) { for (final m in (a['months'] as Map).values) { for (final e in (m as Map).values) {
+        for (final p in pays(e)) { if ('${p['date']}'.startsWith(k)) v += num_(p['amt']); }
+      } } }
       return (k, v);
     }).toList();
-    final each = [for (final a in list) ('${a['name']}', rows(a, month).values.fold(0.0, (v, e) => v + total(e)))];
+    final each = [for (final a in list) ('${a['name']}', rows(a, periodKey(now, a['period'])).values.fold(0.0, (v, e) => v + total(e)))];
     Widget bars(String title, List<(String, double)> data) {
       final top = data.fold(1.0, (m, x) => x.$2 > m ? x.$2 : m);
       return Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -249,13 +287,13 @@ class _Home extends State<Home> {
     return [
       if (tab == 0) ...[
       Card(color: blue, child: ListTile(leading: Image.asset('assets/icon.png', width: 52),
-        title: Text('মাস: $month', style: const TextStyle(color: Colors.white70)),
+        title: const Text('চলতি মেয়াদ', style: TextStyle(color: Colors.white70)),
         subtitle: Text('মোট প্রাপ্য ${tk(sum)}', style: const TextStyle(color: gold, fontSize: 24, fontWeight: FontWeight.bold)))),
       Row(children: [stat('পরিশোধিত', tk(paid), Colors.green.shade700), stat('বাকি', tk(sum - paid), Colors.red.shade700)]),
       Row(children: [stat('এজেন্সি', '${list.length}', Colors.indigo), stat('সদস্য', '$members', Colors.teal)]),
       const SizedBox(height: 8),
-      bars('গত ৬ মাসের খরচ', trend),
-      bars('এই মাসে এজেন্সিভিত্তিক', each),
+      bars('গত ৬ মাসে পরিশোধ', trend),
+      bars('চলতি মেয়াদে এজেন্সিভিত্তিক', each),
       ],
       if (tab == 1) ...[
       const Padding(padding: EdgeInsets.symmetric(vertical: 10), child: Text('আমার এজেন্সি', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
@@ -272,7 +310,7 @@ class _Agency extends State<Agency> {
   DateTime d = DateTime.now();
   String q = '';
   bool onlyDue = false;
-  String get month => '${d.year}-${d.month.toString().padLeft(2, '0')}';
+  String get month => periodKey(d, widget.a['period']);
   Future<void> done() async { await save(); setState(() {}); }
 
   Future<void> member([Map? m]) async {
@@ -314,14 +352,14 @@ class _Agency extends State<Agency> {
       floatingActionButton: FloatingActionButton(onPressed: member, child: const Icon(Icons.person_add)),
       body: ListView(padding: const EdgeInsets.fromLTRB(12, 12, 12, 90), children: [
         Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          IconButton(icon: const Icon(Icons.chevron_left), onPressed: () => setState(() => d = DateTime(d.year, d.month - 1))),
-          Text('মাস: $month', style: const TextStyle(fontSize: 18)),
-          IconButton(icon: const Icon(Icons.chevron_right), onPressed: () => setState(() => d = DateTime(d.year, d.month + 1)))]),
+          IconButton(icon: const Icon(Icons.chevron_left), onPressed: () => setState(() => d = shift(d, a['period'], -1))),
+          Flexible(child: Text('মেয়াদ: ${periodName(month)}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 16))),
+          IconButton(icon: const Icon(Icons.chevron_right), onPressed: () => setState(() => d = shift(d, a['period'], 1)))]),
         Card(child: ListTile(title: Text('মোট: ${tk(sum)}'), subtitle: Text('পরিশোধিত: ${tk(paid)}   বাকি: ${tk(sum - paid)}'))),
         Wrap(spacing: 8, children: [
           FilledButton(onPressed: () => makePdf(a['name'], '${a['code'] ?? '-'}', month, all.values.toList(), false), child: const Text('প্রাথমিক PDF')),
           FilledButton(onPressed: () => makePdf(a['name'], '${a['code'] ?? '-'}', month, all.values.toList(), true), child: const Text('পেইড PDF'))]),
-        OutlinedButton.icon(icon: const Icon(Icons.verified), label: const Text('এই মাসের হিসাব অনুমোদন'), onPressed: () async {
+        OutlinedButton.icon(icon: const Icon(Icons.verified), label: const Text('এই মেয়াদের হিসাব অনুমোদন'), onPressed: () async {
           if (!await sure(context, 'টাকা থাকা সব হিসাব অনুমোদন করে লক করবেন?')) return;
           final m = (a['months'] as Map).putIfAbsent(month, () => <String, dynamic>{});
           for (final x in all.entries) { if (total(x.value) > 0) { x.value['approved'] = true; m[x.key] = x.value; } }
@@ -406,7 +444,7 @@ class _Entry extends State<Entry> {
     applyAdv(widget.a, widget.id, widget.month, e);
     final lock = locked(e), manual = e['manual'] == true, due = total(e) - paidAmt(e);
     return Scaffold(
-      appBar: AppBar(title: Text('${label(e)} • ${widget.month}'), actions: [IconButton(icon: const Icon(Icons.history),
+      appBar: AppBar(title: Text('${label(e)} • ${periodName(widget.month)}'), actions: [IconButton(icon: const Icon(Icons.history),
           onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => History(widget.a, widget.id, label(e)))))]),
       body: ListView(padding: const EdgeInsets.all(16), children: [
         Card(child: Column(children: [
@@ -480,7 +518,7 @@ class _History extends State<History> {
             setState(() {});
           })),
         const Divider(),
-        for (final m in months.reversed) ListTile(title: Text(m), subtitle: Text('পরিশোধিত ${tk(paidAmt(a['months'][m][id]))}'), trailing: Text(tk(total(a['months'][m][id])))),
+        for (final m in months.reversed) ListTile(title: Text(periodName(m)), subtitle: Text('পরিশোধিত ${tk(paidAmt(a['months'][m][id]))}'), trailing: Text(tk(total(a['months'][m][id])))),
       ]));
   }
 }
@@ -524,7 +562,7 @@ Future<void> makePdf(String agency, String code, String month, List<Map> list, b
     blocks.add((s, 28, false));
   }
   blocks.add(('${paid ? 'সর্বমোট পরিশোধিত' : 'সর্বমোট প্রাপ্য'}: ${tk(sum)}', 34, true));
-  await renderPdf('$agency\nএজেন্সি কোড: $code\nমাস: $month\n${paid ? 'চূড়ান্ত পরিশোধিত হিসাব' : 'প্রাথমিক হিসাব'}', blocks, '${agency}_${month}_${paid ? 'paid' : 'draft'}.pdf');
+  await renderPdf('$agency\nএজেন্সি কোড: $code\nমেয়াদ: ${periodName(month)}\n${paid ? 'চূড়ান্ত পরিশোধিত হিসাব' : 'প্রাথমিক হিসাব'}', blocks, '${agency}_${month}_${paid ? 'paid' : 'draft'}.pdf');
 }
 
 Future<void> renderPdf(String head, List<(String, double, bool)> blocks, String filename) async {
@@ -570,22 +608,24 @@ class _Summary extends State<Summary> {
   DateTime d = DateTime.now();
   @override
   Widget build(BuildContext context) {
-    final month = '${d.year}-${d.month.toString().padLeft(2, '0')}';
     double sum = 0, paid = 0;
     final cards = <Widget>[];
     for (final a in db['agencies']) {
       double t = 0, p = 0;
-      for (final e in rows(a, month).values) { t += total(e); p += paidAmt(e); }
+      for (final e in rows(a, periodKey(d, a['period'])).values) { t += total(e); p += paidAmt(e); }
       sum += t; paid += p;
-      cards.add(Card(child: ListTile(title: Text('${a['name']} (${a['code'] ?? '-'})'), subtitle: Text('মোট ${tk(t)}\nপরিশোধিত ${tk(p)}   বাকি ${tk(t - p)}'))));
+      cards.add(Card(child: ListTile(title: Text('${a['name']} (${a['code'] ?? '-'}) • ${periodName(periodKey(d, a['period']))}'), subtitle: Text('মোট ${tk(t)}\nপরিশোধিত ${tk(p)}   বাকি ${tk(t - p)}'))));
     }
     return Scaffold(appBar: AppBar(title: const Text('মাসিক সারাংশ')), body: ListView(padding: const EdgeInsets.all(12), children: [
       Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
         IconButton(icon: const Icon(Icons.chevron_left), onPressed: () => setState(() => d = DateTime(d.year, d.month - 1))),
-        Text('মাস: $month'),
+        TextButton(child: Text(ymd(d)), onPressed: () async {
+          final x = await showDatePicker(context: context, initialDate: d, firstDate: DateTime(2020), lastDate: DateTime(2100));
+          if (x != null) setState(() => d = x);
+        }),
         IconButton(icon: const Icon(Icons.chevron_right), onPressed: () => setState(() => d = DateTime(d.year, d.month + 1)))]),
       Text('সব এজেন্সি: ${tk(sum)}\nপরিশোধিত: ${tk(paid)}   বাকি: ${tk(sum - paid)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-      FilledButton.icon(icon: const Icon(Icons.admin_panel_settings), label: const Text('অ্যাডমিন PDF'), onPressed: () => adminPdf(month)),
+      FilledButton.icon(icon: const Icon(Icons.admin_panel_settings), label: const Text('অ্যাডমিন PDF'), onPressed: () => adminPdf(d)),
       ...cards,
     ]));
   }
@@ -602,12 +642,12 @@ Future<void> payslip(Map a, String month, Map e) {
   d += '\nঅগ্রিম কর্তন: ${tk(num_(e['adv']))}\nক্যাশ আউট চার্জ (হাজারে): ${tk(num_(e['fee']))}';
   var p = 'পরিশোধিত: ${tk(paidAmt(e))}\nবাকি: ${tk(total(e) - paidAmt(e))}';
   for (final x in pays(e)) { p += '\n${x['date']} • ${tk(num_(x['amt']))} • ${x['trx']}'; }
-  return renderPdf('${a['name']}\nবেতন স্লিপ: $month', [(d, 28, false), ('মোট প্রাপ্য: ${tk(total(e))}', 34, true), (p, 28, false)], 'slip_${e['name']}_$month.pdf');
+  return renderPdf('${a['name']}\nবেতন স্লিপ: ${periodName(month)}', [(d, 28, false), ('মোট প্রাপ্য: ${tk(total(e))}', 34, true), (p, 28, false)], 'slip_${e['name']}_$month.pdf');
 }
 
 Future<void> sendMessage(BuildContext c, String month, Map e, bool whatsapp) async {
   final last = pays(e).last;
-  final text = '${e['name']}, $month মাসের ${tk(num_(last['amt']))} আপনার ${e['method']} নম্বরে পাঠানো হয়েছে। Transaction ID: ${last['trx']}';
+  final text = '${e['name']}, ${periodName(month)} মেয়াদের ${tk(num_(last['amt']))} আপনার ${e['method']} নম্বরে পাঠানো হয়েছে। Transaction ID: ${last['trx']}';
   var n = '${e['phone']}';
   for (var i = 0; i < 10; i++) { n = n.replaceAll('০১২৩৪৫৬৭৮৯'[i], '$i'); }
   n = n.replaceAll(RegExp(r'[^0-9]'), '');
@@ -696,7 +736,7 @@ Future<void> importCsv(BuildContext c, Map a, String month) async {
       sum += amount;
     }
     if (!c.mounted) return;
-    var msg = '$month মাস\n${found.length} জনের বেতন বসবে (নতুন $fresh)\nমোট ${tk(sum)}\nলক থাকায় বাদ: $skipped\nভুল সারি: ${errors.length}';
+    var msg = '${periodName(month)}\n${found.length} জনের বেতন বসবে (নতুন $fresh)\nমোট ${tk(sum)}\nলক থাকায় বাদ: $skipped\nভুল সারি: ${errors.length}';
     if (errors.isNotEmpty) msg += '\n${errors.take(5).join('\n')}';
     if (mismatch > 0) msg += '\nসতর্কতা: $mismatch জনের নম্বর মেলেনি, অ্যাপের নম্বরই থাকবে';
     if (!await sure(c, '$msg\n\nসেভ করবেন?')) return;
@@ -716,14 +756,14 @@ Future<void> importCsv(BuildContext c, Map a, String month) async {
   }
 }
 
-Future<void> adminPdf(String month) {
+Future<void> adminPdf(DateTime d) {
   final blocks = <(String, double, bool)>[];
   double sum = 0, paid = 0;
   for (final a in db['agencies']) {
-    blocks.add(('এজেন্সি: ${a['name']}  |  কোড: ${a['code'] ?? '-'}', 32, true));
+    blocks.add(('এজেন্সি: ${a['name']}  |  কোড: ${a['code'] ?? '-'}  |  ${periodName(periodKey(d, a['period']))}', 32, true));
     double t = 0, p = 0;
     var n = 0;
-    for (final e in rows(a, month).values) {
+    for (final e in rows(a, periodKey(d, a['period'])).values) {
       final total_ = total(e), got = paidAmt(e);
       t += total_; p += got;
       final status = total_ <= 0 ? 'হিসাব নেই' : total_ - got < 0.005 ? 'পরিশোধ' : got > 0 ? 'আংশিক পরিশোধ' : 'বাকি';
@@ -735,7 +775,7 @@ Future<void> adminPdf(String month) {
     sum += t; paid += p;
   }
   blocks.add(('সর্বমোট ${tk(sum)}\nপরিশোধিত ${tk(paid)}\nবাকি ${tk(sum - paid)}', 34, true));
-  return renderPdf('অ্যাডমিন রিপোর্ট (গোপনীয়)\nমাস: $month', blocks, 'admin_$month.pdf');
+  return renderPdf('অ্যাডমিন রিপোর্ট (গোপনীয়)\nতারিখ: ${ymd(d)}', blocks, 'admin_${ymd(d)}.pdf');
 }
 
 class Settings extends StatefulWidget { const Settings({super.key}); @override State<Settings> createState() => _Settings(); }
@@ -793,6 +833,18 @@ class _Settings extends State<Settings> {
 
 final english = ValueNotifier(false);
 const words = <String, String>{
+  'বেতনের মেয়াদ': 'Pay period',
+  'চলতি মেয়াদ': 'Current period',
+  'মেয়াদ:': 'Period:',
+  ' মেয়াদের ': ' period: ',
+  '৭ দিন': '7 days',
+  '১৫ দিন': '15 days',
+  'মাসিক': 'Monthly',
+  '৩ মাস': '3 months',
+  '১ বছর': '1 year',
+  'গত ৬ মাসে পরিশোধ': 'Paid in last 6 months',
+  'চলতি মেয়াদে এজেন্সিভিত্তিক': 'Current period by agency',
+  'এই মেয়াদের হিসাব অনুমোদন': 'Approve this period',
   'আপনার ডিভাইস আইডি': 'Your device ID',
   'আইডি কপি করুন': 'Copy ID',
   'অনুমোদন যাচাই করুন': 'Check approval',
