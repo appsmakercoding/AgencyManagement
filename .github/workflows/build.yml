@@ -5,23 +5,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Arrange files
+      - name: Find files in any folder
         run: |
-          mkdir -p lib assets ci
-          cp main.dart lib/
-          cp icon.png assets/
-          cp debug.keystore ci/
+          for z in *.zip; do if [ -f "$z" ]; then unzip -oq "$z" -d "_zip/${z%.zip}"; fi; done
+          pick() { find . -type f -name "$1" -not -path './app/*' -print0 | xargs -0 -r grep -l "$2" | head -n 1; }
+          MAIN=$(pick 'main*.dart' 'importCsv')
+          SPEC=$(pick 'pubspec*.yaml' 'url_launcher')
+          ICON=$(find . -type f -name 'icon*.png' | head -n 1)
+          KEY=$(find . -type f -name '*.keystore' | head -n 1)
+          echo "main=$MAIN pubspec=$SPEC icon=$ICON key=$KEY"
+          if [ -z "$MAIN" ]; then echo "New main.dart not found"; exit 1; fi
+          if [ -z "$SPEC" ]; then echo "New pubspec.yaml not found"; exit 1; fi
+          if [ -z "$ICON" ]; then echo "icon.png not found"; exit 1; fi
+          if [ -z "$KEY" ]; then echo "debug.keystore not found"; exit 1; fi
+          mkdir -p app/lib app/assets ~/.android
+          cp "$MAIN" app/lib/main.dart
+          cp "$SPEC" app/pubspec.yaml
+          cp "$ICON" app/assets/icon.png
+          cp "$KEY" ~/.android/debug.keystore
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - uses: subosito/flutter-action@v2
         with: {channel: stable}
-      - run: flutter create --platforms android --org com.hasan --project-name agency_management .
-      - run: sed -i 's/android:label="[^"]*"/android:label="Agency Management"/' android/app/src/main/AndroidManifest.xml
-      - run: mkdir -p ~/.android && cp ci/debug.keystore ~/.android/debug.keystore
-      - run: flutter pub get
-      - run: dart run flutter_launcher_icons
-      - run: flutter build apk --release
+      - name: Build
+        working-directory: app
+        run: |
+          flutter create --platforms android --org com.hasan --project-name agency_management .
+          sed -i 's/android:label="[^"]*"/android:label="Agency Management"/' android/app/src/main/AndroidManifest.xml
+          flutter pub get
+          dart run flutter_launcher_icons
+          flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
           name: Agency-Management-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
