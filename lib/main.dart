@@ -1,8 +1,14 @@
-// APPVER 6
+// APPVER 11
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'package:crypto/crypto.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:flutter/material.dart' as fm;
 import 'package:flutter/services.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -16,7 +22,53 @@ import 'package:shared_preferences/shared_preferences.dart';
 const blue = Color(0xFF0B2A5B), gold = Color(0xFFD9A62E);
 late SharedPreferences sp;
 Map db = {'agencies': []};
-Future<void> save() => sp.setString('db', jsonEncode(db));
+const cloudUrl = 'https://agencymanagement-a4d0f-default-rtdb.firebaseio.com';
+Timer? timer;
+bool sending = false;
+Future<void> save() async {
+  final before = sp.getString('db');
+  final changes = diff(before == null ? {'agencies': []} : jsonDecode(before), db);
+  if (changes.isNotEmpty) {
+    final t = DateTime.now().toString().substring(0, 16);
+    db['log'] = <dynamic>[for (final c in changes) {'t': t, 'm': c}, ...(db['log'] ?? [])].take(500).toList();
+  }
+  await sp.setString('db', jsonEncode(db));
+  await sp.setBool('pending', true);
+  timer?.cancel();
+  timer = Timer(const Duration(seconds: 5), autoBackup);
+}
+
+Future<Map> call(String method, String link, [Object? body]) async {
+  final client = HttpClient();
+  try {
+    final q = await client.openUrl(method, Uri.parse(link));
+    if (body != null) { q.headers.contentType = ContentType.json; q.add(utf8.encode(jsonEncode(body))); }
+    final r = await q.close().timeout(const Duration(seconds: 30));
+    final data = jsonDecode(await r.transform(utf8.decoder).join());
+    if (r.statusCode != 200) throw '${data['error'] is Map ? data['error']['message'] : data['error']}';
+    return data ?? {};
+  } finally {
+    client.close();
+  }
+}
+
+// Runs after each change and at start-up. Empty data never replaces the cloud copy.
+Future<void> autoBackup() async {
+  final key = sp.getString('key'), refresh = sp.getString('refresh');
+  if (sending || key == null || refresh == null || sp.getBool('pending') != true || (db['agencies'] as List).isEmpty) return;
+  sending = true;
+  try {
+    final auth = await call('POST', 'https://securetoken.googleapis.com/v1/token?key=$key', {'grant_type': 'refresh_token', 'refresh_token': refresh});
+    final sent = jsonEncode(db), time = DateTime.now().toString().substring(0, 16);
+    await call('PUT', '$cloudUrl/backup.json?auth=${auth['id_token']}', {'data': sent, 'time': time});
+    await sp.setString('last', time);
+    if (sent == jsonEncode(db)) await sp.setBool('pending', false);
+  } catch (_) {
+    // stays pending and is retried after the next change or app start
+  } finally {
+    sending = false;
+  }
+}
 String uid() => DateTime.now().microsecondsSinceEpoch.toString();
 double num_(dynamic v) {
   var s = '${v ?? ''}'.replaceAll(',', '').trim();
@@ -65,19 +117,28 @@ Map<String, Map> rows(Map a, String month) {
   return out;
 }
 
+final dark = ValueNotifier(false);
+ThemeData look(Brightness b) {
+  final t = ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: blue, brightness: b), appBarTheme: const AppBarTheme(backgroundColor: blue, foregroundColor: Colors.white));
+  return t.copyWith(textTheme: GoogleFonts.hindSiliguriTextTheme(t.textTheme));
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   sp = await SharedPreferences.getInstance();
   final s = sp.getString('db');
   if (s != null) db = jsonDecode(s);
-  runApp(MaterialApp(
+  dark.value = sp.getBool('dark') ?? false;
+  english.value = sp.getBool('en') ?? false;
+  autoBackup();
+  runApp(ValueListenableBuilder<bool>(valueListenable: dark, builder: (_, isDark, __) => MaterialApp(
     title: 'Agency Management', debugShowCheckedModeBanner: false,
-    theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: blue), appBarTheme: const AppBarTheme(backgroundColor: blue, foregroundColor: Colors.white)),
-    builder: (c, child) => Column(children: [
+    theme: look(Brightness.light), darkTheme: look(Brightness.dark), themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
+    builder: (c, child) => Lock(Column(children: [
       Expanded(child: child!),
       const Material(color: blue, child: SafeArea(top: false, child: SizedBox(width: double.infinity, child: Padding(padding: EdgeInsets.all(6), child: Text('Powered by Hasan', textAlign: TextAlign.center, style: TextStyle(color: gold)))))),
-    ]),
-    home: const Home()));
+    ])),
+    home: const Home())));
 }
 
 void toast(BuildContext c, String m) => ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m)));
@@ -90,7 +151,7 @@ Future<List<String>?> form(BuildContext c, String title, List<String> labels, [L
   return showDialog<List<String>>(context: c, builder: (c) => AlertDialog(
     title: Text(title),
     content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-      for (var i = 0; i < labels.length; i++) TextField(controller: t[i], decoration: InputDecoration(labelText: labels[i]))])),
+      for (var i = 0; i < labels.length; i++) TextField(controller: t[i], decoration: InputDecoration(labelText: tr(labels[i])))])),
     actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('বাতিল')),
       FilledButton(onPressed: () => Navigator.pop(c, t.map((x) => x.text.trim()).toList()), child: const Text('ঠিক আছে'))]));
 }
@@ -100,6 +161,13 @@ Future<bool> sure(BuildContext c, String q) async => await showDialog<bool>(cont
 
 class Home extends StatefulWidget { const Home({super.key}); @override State<Home> createState() => _Home(); }
 class _Home extends State<Home> {
+  void relabel() => setState(() {});
+  @override
+  void initState() { super.initState(); english.addListener(relabel); }
+  int tab = 0;
+  Widget nav() => NavigationBar(selectedIndex: tab, onDestinationSelected: (v) => setState(() => tab = v), destinations: [
+    NavigationDestination(icon: Icon(Icons.home), label: tr('হোম')), NavigationDestination(icon: Icon(Icons.business), label: tr('এজেন্সি')),
+    NavigationDestination(icon: Icon(Icons.bar_chart), label: tr('রিপোর্ট')), NavigationDestination(icon: Icon(Icons.settings), label: tr('সেটিংস'))]);
   Future<void> done() async { await save(); setState(() {}); }
   Future<void> agency([Map? a]) async {
     final r = await form(context, 'এজেন্সি', ['এজেন্সির নাম', 'এজেন্সি কোড'], a == null ? null : [a['name'], a['code']]);
@@ -115,7 +183,9 @@ class _Home extends State<Home> {
   @override
   Widget build(BuildContext context) {
     final list = db['agencies'] as List;
+    if (tab > 1) return Scaffold(body: tab == 2 ? const Summary() : const Settings(), bottomNavigationBar: nav());
     return Scaffold(
+      bottomNavigationBar: nav(),
       appBar: AppBar(title: const Text('Agency Management'), actions: [PopupMenuButton<int>(
         onSelected: (v) async {
           if (v == 0) {
@@ -131,7 +201,7 @@ class _Home extends State<Home> {
           }
         },
         itemBuilder: (_) => const [PopupMenuItem(value: 2, child: Text('মাসিক সারাংশ')), PopupMenuItem(value: 0, child: Text('ব্যাকআপ ফাইল পাঠান')), PopupMenuItem(value: 1, child: Text('ফাইল থেকে রিস্টোর'))])]),
-      floatingActionButton: FloatingActionButton.extended(icon: const Icon(Icons.add_business), label: const Text('এজেন্সি'), onPressed: agency),
+      floatingActionButton: tab != 1 ? null : FloatingActionButton.extended(icon: const Icon(Icons.add_business), label: const Text('এজেন্সি'), onPressed: agency),
       body: ListView(padding: const EdgeInsets.all(12), children: [
         ...dashboard(context, list),
       ]));
@@ -161,19 +231,38 @@ class _Home extends State<Home> {
       Text(title, style: const TextStyle(color: Colors.white70)),
       FittedBox(child: Text(value, style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold))),
     ]))));
+    final trend = [for (var i = 5; i >= 0; i--) DateTime(now.year, now.month - i)].map((d) {
+      final k = '${d.year}-${d.month.toString().padLeft(2, '0')}';
+      var v = 0.0;
+      for (final a in list) { for (final e in rows(a, k).values) { v += total(e); } }
+      return (k, v);
+    }).toList();
+    final each = [for (final a in list) ('${a['name']}', rows(a, month).values.fold(0.0, (v, e) => v + total(e)))];
+    Widget bars(String title, List<(String, double)> data) {
+      final top = data.fold(1.0, (m, x) => x.$2 > m ? x.$2 : m);
+      return Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+        for (final x in data) ...[const SizedBox(height: 8), Text('${x.$1}  •  ${tk(x.$2)}'),
+          LinearProgressIndicator(value: (x.$2 / top).clamp(0.0, 1.0), minHeight: 12, color: gold)],
+      ])));
+    }
     return [
+      if (tab == 0) ...[
       Card(color: blue, child: ListTile(leading: Image.asset('assets/icon.png', width: 52),
         title: Text('মাস: $month', style: const TextStyle(color: Colors.white70)),
         subtitle: Text('মোট প্রাপ্য ${tk(sum)}', style: const TextStyle(color: gold, fontSize: 24, fontWeight: FontWeight.bold)))),
       Row(children: [stat('পরিশোধিত', tk(paid), Colors.green.shade700), stat('বাকি', tk(sum - paid), Colors.red.shade700)]),
       Row(children: [stat('এজেন্সি', '${list.length}', Colors.indigo), stat('সদস্য', '$members', Colors.teal)]),
       const SizedBox(height: 8),
-      FilledButton.tonalIcon(icon: const Icon(Icons.bar_chart), label: const Text('মাসিক সারাংশ'),
-        onPressed: () async { await Navigator.push(context, MaterialPageRoute(builder: (_) => const Summary())); setState(() {}); }),
+      bars('গত ৬ মাসের খরচ', trend),
+      bars('এই মাসে এজেন্সিভিত্তিক', each),
+      ],
+      if (tab == 1) ...[
       const Padding(padding: EdgeInsets.symmetric(vertical: 10), child: Text('আমার এজেন্সি', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
       if (list.isEmpty) const Center(child: Text('নিচের বাটন চেপে প্রথম এজেন্সি যোগ করুন')),
       ...cards,
       const SizedBox(height: 80),
+      ],
     ];
   }
 }
@@ -238,9 +327,12 @@ class _Agency extends State<Agency> {
           for (final x in all.entries) { if (total(x.value) > 0) { x.value['approved'] = true; m[x.key] = x.value; } }
           await done();
         }),
-        TextField(decoration: const InputDecoration(prefixIcon: Icon(Icons.search), labelText: 'নাম, কোড বা নম্বর'), onChanged: (v) => setState(() => q = v.toLowerCase())),
+        TextField(decoration: InputDecoration(prefixIcon: const Icon(Icons.search), labelText: tr('নাম, কোড বা নম্বর')), onChanged: (v) => setState(() => q = v.toLowerCase())),
         FilterChip(label: const Text('শুধু বাকি'), selected: onlyDue, onSelected: (v) => setState(() => onlyDue = v)),
         for (final id in all.keys.where((k) => '${label(all[k]!)} ${all[k]!['phone']}'.toLowerCase().contains(q) && (!onlyDue || total(all[k]!) - paidAmt(all[k]!) > 0))) Card(child: ListTile(
+          leading: CircleAvatar(backgroundColor: Colors.primaries[id.hashCode % Colors.primaries.length], foregroundColor: Colors.white,
+              backgroundImage: a['photos']?[id] == null ? null : MemoryImage(base64Decode(a['photos'][id])),
+              child: a['photos']?[id] != null ? null : fm.Text('${all[id]!['name']} '.characters.first)),
           title: Text(label(all[id]!)),
           subtitle: Text('${all[id]!['method']}: ${all[id]!['phone']}\n${all[id]!['paid'] == true ? '✅ পেইড' : paidAmt(all[id]!) > 0 ? '◐ আংশিক, বাকি ${tk(total(all[id]!) - paidAmt(all[id]!))}' : all[id]!['approved'] == true ? '☑ অনুমোদিত' : '⏳ বাকি'}'),
           trailing: Text(tk(total(all[id]!)), style: const TextStyle(fontSize: 16)),
@@ -251,7 +343,9 @@ class _Agency extends State<Agency> {
             final m = found.first;
             final v = await showDialog<int>(context: context, builder: (c) => SimpleDialog(children: [
               SimpleDialogOption(onPressed: () => Navigator.pop(c, 1), child: const Text('সদস্যের তথ্য বদলান')),
-              SimpleDialogOption(onPressed: () => Navigator.pop(c, 2), child: const Text('সদস্য বাদ দিন'))]));
+              SimpleDialogOption(onPressed: () => Navigator.pop(c, 2), child: const Text('সদস্য বাদ দিন')),
+              SimpleDialogOption(onPressed: () => Navigator.pop(c, 3), child: const Text('ছবি দিন'))]));
+            if (v == 3 && context.mounted) { await photo(context, a, id); setState(() {}); }
             if (v == 1) await member(m);
             if (v == 2 && context.mounted && await sure(context, 'বাদ দেবেন?')) { a['members'].remove(m); await done(); }
           })),
@@ -271,7 +365,7 @@ class _Entry extends State<Entry> {
     await save();
   }
   Widget field(String key, String title) => TextFormField(key: ValueKey(key), initialValue: '${e[key] ?? ''}',
-      decoration: InputDecoration(labelText: title), onChanged: (v) => setState(() => e[key] = v));
+      decoration: InputDecoration(labelText: tr(title)), onChanged: (v) => setState(() => e[key] = v));
 
   Future<void> addWork(bool pct, [Map? old]) async {
     final r = await form(context, pct ? 'শতকরা কমিশন' : 'প্রতি কাজে কমিশন',
@@ -440,7 +534,7 @@ Future<void> renderPdf(String head, List<(String, double, bool)> blocks, String 
   late Canvas cv;
   double y = 0;
   double text(String s, double size, bool bold, double top) {
-    final t = TextPainter(text: TextSpan(text: s, style: TextStyle(color: Colors.black, fontSize: size, fontWeight: bold ? FontWeight.bold : FontWeight.normal)), textDirection: TextDirection.ltr)..layout(maxWidth: w - 140);
+    final t = TextPainter(text: TextSpan(text: tr(s), style: TextStyle(color: Colors.black, fontSize: size, fontWeight: bold ? FontWeight.bold : FontWeight.normal)), textDirection: TextDirection.ltr)..layout(maxWidth: w - 140);
     t.paint(cv, Offset(70, top));
     return t.height;
   }
@@ -461,7 +555,7 @@ Future<void> renderPdf(String head, List<(String, double, bool)> blocks, String 
     final lines = b.$1.split('\n');
     for (var i = 0; i < lines.length; i += 10) {
       final part = lines.skip(i).take(10).join('\n');
-      final t = TextPainter(text: TextSpan(text: part, style: TextStyle(fontSize: b.$2)), textDirection: TextDirection.ltr)..layout(maxWidth: w - 140);
+      final t = TextPainter(text: TextSpan(text: tr(part), style: TextStyle(fontSize: b.$2)), textDirection: TextDirection.ltr)..layout(maxWidth: w - 140);
       if (y + t.height > h - 100) { await end(); start(); }
       y += text(part, b.$2, b.$3, y);
     }
@@ -518,7 +612,8 @@ Future<void> sendMessage(BuildContext c, String month, Map e, bool whatsapp) asy
   for (var i = 0; i < 10; i++) { n = n.replaceAll('০১২৩৪৫৬৭৮৯'[i], '$i'); }
   n = n.replaceAll(RegExp(r'[^0-9]'), '');
   if (n.startsWith('88')) n = n.substring(2);
-  final uri = Uri.parse(whatsapp ? 'https://wa.me/88$n?text=${Uri.encodeComponent(text)}' : 'sms:$n?body=${Uri.encodeComponent(text)}');
+  final msg = tr(text);
+  final uri = Uri.parse(whatsapp ? 'https://wa.me/88$n?text=${Uri.encodeComponent(msg)}' : 'sms:$n?body=${Uri.encodeComponent(msg)}');
   var ok = false;
   try { ok = await launchUrl(uri, mode: LaunchMode.externalApplication); } catch (_) {}
   if (!ok && c.mounted) toast(c, 'মেসেজ অ্যাপ খোলা যায়নি');
@@ -641,4 +736,393 @@ Future<void> adminPdf(String month) {
   }
   blocks.add(('সর্বমোট ${tk(sum)}\nপরিশোধিত ${tk(paid)}\nবাকি ${tk(sum - paid)}', 34, true));
   return renderPdf('অ্যাডমিন রিপোর্ট (গোপনীয়)\nমাস: $month', blocks, 'admin_$month.pdf');
+}
+
+class Settings extends StatefulWidget { const Settings({super.key}); @override State<Settings> createState() => _Settings(); }
+class _Settings extends State<Settings> {
+  bool busy = false;
+
+  Future<void> cloud(bool upload) async {
+    final r = await form(context, 'Firebase লগইন', ['Web API Key', 'Email', 'Password (সেভ হবে না)'], [sp.getString('key'), sp.getString('email'), '']);
+    if (r == null || !mounted) return;
+    setState(() => busy = true);
+    try {
+      final auth = await call('POST', 'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${r[0]}', {'email': r[1], 'password': r[2], 'returnSecureToken': true});
+      await sp.setString('key', r[0]);
+      await sp.setString('email', r[1]);
+      final link = '$cloudUrl/backup.json?auth=${auth['idToken']}';
+      final old = await call('GET', link);
+      if (!mounted) return;
+      final time = old['time'] ?? 'কিছু নেই';
+      if (upload) {
+        if (!await sure(context, 'ক্লাউডে আগের ব্যাকআপ: $time\nএই ফোনের ডেটা দিয়ে বদলাবেন?')) return;
+        final time = DateTime.now().toString().substring(0, 16);
+        await call('PUT', link, {'data': jsonEncode(db), 'time': time});
+        await sp.setString('last', time);
+        await sp.setString('refresh', auth['refreshToken']);
+      } else {
+        if (old['data'] == null) throw 'ক্লাউডে কোনো ডেটা নেই';
+        if (!await sure(context, '$time এর ব্যাকআপ দিয়ে ফোনের ডেটা বদলাবেন?')) return;
+        db = jsonDecode(old['data']);
+        await sp.setString('refresh', auth['refreshToken']);
+        await save();
+      }
+      if (mounted) toast(context, 'সম্পন্ন হয়েছে');
+    } catch (e) {
+      if (mounted) toast(context, 'হয়নি: $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: const Text('সেটিংস')), body: ListView(children: [
+    SwitchListTile(title: const Text('English'), value: english.value, onChanged: (v) { english.value = v; sp.setBool('en', v); setState(() {}); }),
+    ListTile(leading: const Icon(Icons.history), title: const Text('পরিবর্তনের রেকর্ড'), onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(
+      appBar: AppBar(title: const Text('পরিবর্তনের রেকর্ড')),
+      body: ListView(children: [for (final x in (db['log'] ?? []) as List) ListTile(title: Text('${x['m']}'), subtitle: Text('${x['t']}'))]))))),
+    ListTile(leading: const Icon(Icons.lock), title: const Text('এখনই লক করুন'), onTap: () => unlocked.value = false),
+    SwitchListTile(title: const Text('ডার্ক মোড'), value: dark.value, onChanged: (v) { dark.value = v; sp.setBool('dark', v); setState(() {}); }),
+    ListTile(leading: const Icon(Icons.cloud_upload), title: const Text('ক্লাউডে ব্যাকআপ রাখুন'), enabled: !busy, onTap: () => cloud(true)),
+    ListTile(leading: const Icon(Icons.cloud_download), title: const Text('ক্লাউড থেকে ফিরিয়ে আনুন'), enabled: !busy, onTap: () => cloud(false)),
+    if (busy) const LinearProgressIndicator(),
+    ListTile(leading: const Icon(Icons.sync), title: Text(sp.getString('refresh') == null ? 'অটো ব্যাকআপ: বন্ধ (একবার ব্যাকআপ রাখলে চালু হবে)' : 'অটো ব্যাকআপ: চালু'),
+      subtitle: Text('শেষ ব্যাকআপ: ${sp.getString('last') ?? 'এখনো হয়নি'}')),
+  ]));
+}
+
+final english = ValueNotifier(false);
+const words = <String, String>{
+  'আপনার ডিভাইস আইডি': 'Your device ID',
+  'আইডি কপি করুন': 'Copy ID',
+  'অনুমোদন যাচাই করুন': 'Check approval',
+  'এই ফোন এখনো অনুমোদিত নয়। ইন্টারনেট চালু রাখুন।': 'This phone is not approved yet. Keep internet on.',
+  'রেজিস্টার করুন': 'Register',
+  'লগইন': 'Log in',
+  'ইউজার নাম': 'Username',
+  'পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)': 'Password (at least 6 characters)',
+  'পাসওয়ার্ড আবার দিন': 'Repeat password',
+  'গোপন রিকভারি শব্দ': 'Secret recovery word',
+  'পাসওয়ার্ড ভুলে গেছেন?': 'Forgot password?',
+  'সব ঘর ঠিকভাবে পূরণ করুন': 'Fill in all fields correctly',
+  'তথ্য সঠিক নয়': 'Wrong details',
+  '৩০ সেকেন্ড পরে চেষ্টা করুন': 'Try again after 30 seconds',
+  'এখনই লক করুন': 'Lock now',
+  'হোম': 'Home',
+  'এজেন্সি': 'Agency',
+  'রিপোর্ট': 'Reports',
+  'সেটিংস': 'Settings',
+  'বাতিল': 'Cancel',
+  'ঠিক আছে': 'OK',
+  'না': 'No',
+  'হ্যাঁ': 'Yes',
+  'নাম': 'Name',
+  'টাকা': 'Amount',
+  'তারিখ': 'Date',
+  'নোট': 'Note',
+  'বোনাস': 'Bonus',
+  'কর্তন': 'Deduction',
+  'শতাংশ': 'Percent',
+  'সদস্য': 'Member',
+  'ডার্ক মোড': 'Dark mode',
+  'ম্যানুয়াল': 'Manual',
+  'অটোমেটিক': 'Automatic',
+  'পরিশোধিত': 'Paid',
+  'বাকি': 'Due',
+  'অগ্রিম': 'Advance',
+  'এখন না': 'Not now',
+  'অগ্রিম দিন': 'Give advance',
+  'ছবি দিন': 'Set photo',
+  'ব্যাকআপ ফাইল পাঠান': 'Share backup file',
+  'ফাইল থেকে রিস্টোর': 'Restore from file',
+  'মাসিক সারাংশ': 'Monthly summary',
+  'এজেন্সির নাম': 'Agency name',
+  'এজেন্সি কোড': 'Agency code',
+  'নতুন এজেন্সি': 'New agency',
+  'আমার এজেন্সি': 'My agencies',
+  'সদস্য কোড': 'Member code',
+  'মোবাইল নম্বর': 'Mobile number',
+  'মাধ্যম (বিকাশ/নগদ)': 'Method (bKash/Nagad)',
+  'নির্দিষ্ট বেতন (না থাকলে ০)': 'Fixed salary (0 if none)',
+  'নির্দিষ্ট বেতন': 'Fixed salary',
+  'মোট বেতন': 'Total salary',
+  'সদস্যের তথ্য বদলান': 'Edit member',
+  'সদস্য বাদ দিন': 'Remove member',
+  'বাদ দেবেন?': 'Remove?',
+  'প্রাথমিক PDF': 'Draft PDF',
+  'পেইড PDF': 'Paid PDF',
+  'অ্যাডমিন PDF': 'Admin PDF',
+  'বেতন স্লিপ PDF': 'Payslip PDF',
+  'এই মাসের হিসাব অনুমোদন': 'Approve this month',
+  'টাকা থাকা সব হিসাব অনুমোদন করে লক করবেন?': 'Approve and lock all entries with amounts?',
+  'শুধু বাকি': 'Due only',
+  'নাম, কোড বা নম্বর': 'Name, code or number',
+  'সেভ করুন': 'Save',
+  'টাকা পরিশোধ (পুরো বা আংশিক)': 'Pay (full or partial)',
+  'অনুমোদন বাতিল': 'Cancel approval',
+  'সব পেমেন্ট বাতিল': 'Cancel all payments',
+  'লক খুলবেন?': 'Unlock?',
+  'টাকার পরিমাণ': 'Amount',
+  '+ প্রতি কাজ': '+ Per task',
+  '+ শতকরা': '+ Percentage',
+  'কাজ ও রেট': 'Work and rates',
+  'কাজের নাম': 'Work name',
+  'ক্যাশ আউট চার্জ, প্রতি হাজারে (না দিলে ০)': 'Cash-out charge per 1000 (0 if none)',
+  'অটো ব্যাকআপ: চালু': 'Auto backup: on',
+  'অটো ব্যাকআপ: বন্ধ (একবার ব্যাকআপ রাখলে চালু হবে)': 'Auto backup: off (upload once to enable)',
+  'ক্লাউডে ব্যাকআপ রাখুন': 'Back up to cloud',
+  'ক্লাউড থেকে ফিরিয়ে আনুন': 'Restore from cloud',
+  'পরিবর্তনের রেকর্ড': 'Change history',
+  'Excel/CSV ফাইল আপলোড': 'Upload Excel/CSV',
+  'নমুনা Excel ফাইল নিন': 'Get sample Excel',
+  'সদস্যকে মেসেজ পাঠাবেন?': 'Send a message to the member?',
+  'WhatsApp মেসেজ': 'WhatsApp message',
+  'এখনো হয়নি': 'Never',
+  'গত ৬ মাসের খরচ': 'Last 6 months',
+  'এই মাসে এজেন্সিভিত্তিক': 'This month by agency',
+  'বিকাশ': 'bKash',
+  'নগদ': 'Nagad',
+  'মোট এজেন্সি:': 'Agencies:',
+  'মোট প্রাপ্য টাকা': 'Total payable',
+  'মোট প্রাপ্য': 'Total payable',
+  'সর্বমোট পরিশোধিত': 'Grand total paid',
+  'সর্বমোট প্রাপ্য': 'Grand total payable',
+  'সর্বমোট ': 'Grand total ',
+  'এজেন্সি মোট': 'Agency total',
+  'সব এজেন্সি:': 'All agencies:',
+  'মোট:': 'Total:',
+  'মোট দেওয়া:': 'Total given:',
+  'পরিশোধিত:': 'Paid:',
+  'বাকি:': 'Due:',
+  'পরিশোধিত ': 'Paid ',
+  '  •  বাকি ': '  •  Due ',
+  '   বাকি ': '   Due ',
+  '  |  বাকি ': '  |  Due ',
+  '\nবাকি ': '\nDue ',
+  'মাস:': 'Month:',
+  ' মাস\n': ' month\n',
+  'কোড:': 'Code:',
+  ' জন সদস্য': ' members',
+  ' জন\n': ' members\n',
+  'সদস্য:': 'Member:',
+  'বেতন স্লিপ:': 'Payslip:',
+  'বেতন আপলোড:': 'Salary upload:',
+  'বেতন ': 'Salary ',
+  'বোনাস:': 'Bonus:',
+  'কর্তন:': 'Deduction:',
+  'অগ্রিম কর্তন': 'Advance deducted',
+  'অগ্রিম বাকি:': 'Advance due:',
+  'অগ্রিম ': 'Advance ',
+  'ক্যাশ আউট চার্জ (হাজারে):': 'Cash-out charge (per 1000):',
+  'চূড়ান্ত পরিশোধিত হিসাব': 'Final paid statement',
+  'প্রাথমিক হিসাব': 'Draft statement',
+  'অ্যাডমিন রিপোর্ট (গোপনীয়)': 'Admin report (confidential)',
+  'স্ট্যাটাস:': 'Status:',
+  'আংশিক পরিশোধ': 'Partly paid',
+  'পরিশোধ': 'Paid',
+  'হিসাব নেই': 'No entry',
+  '✅ পেইড': '✅ Paid',
+  '◐ আংশিক, বাকি ': '◐ Partial, due ',
+  '☑ অনুমোদিত': '☑ Approved',
+  '⏳ বাকি': '⏳ Due',
+  'বাকি টাকা কপি:': 'Copy due amount:',
+  'কপি হয়েছে:': 'Copied:',
+  'শেষ ব্যাকআপ:': 'Last backup:',
+  ' নম্বরে টাকা': ' payment',
+  ' মাসের ': ' month: ',
+  ' আপনার ': ' sent to your ',
+  ' নম্বরে পাঠানো হয়েছে।': ' number.',
+  ' যোগ হয়েছে': ' added',
+  ' মোছা হয়েছে': ' removed',
+  ' বদলানো হয়েছে': ' changed',
+  ' অনুমোদিত': ' approved'
+};
+// Short words are replaced only when they are the whole string, so member names stay as typed.
+final phrases = words.keys.where((k) => k.length >= 10 || k.contains(' ') || k.contains(':')).toList()..sort((a, b) => b.length - a.length);
+String tr(String s) {
+  if (!english.value) return s;
+  if (words.containsKey(s)) return words[s]!;
+  for (final k in phrases) { s = s.replaceAll(k, words[k]!); }
+  return s;
+}
+
+class Text extends StatelessWidget {
+  final String data; final TextStyle? style; final TextAlign? textAlign;
+  const Text(this.data, {super.key, this.style, this.textAlign});
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(valueListenable: english,
+      builder: (_, __, ___) => fm.Text(tr(data), style: style, textAlign: textAlign));
+}
+
+Future<void> photo(BuildContext c, Map a, String id) async {
+  try {
+    final f = await openFile(acceptedTypeGroups: [XTypeGroup(label: 'image', mimeTypes: ['image/*'])]);
+    if (f == null) return;
+    final codec = await ui.instantiateImageCodec(await f.readAsBytes(), targetWidth: 128);
+    final png = (await (await codec.getNextFrame()).image.toByteData(format: ui.ImageByteFormat.png))!;
+    a['photos'] = {...?a['photos'], id: base64Encode(png.buffer.asUint8List())};
+    await save();
+  } catch (_) {
+    if (c.mounted) toast(c, 'ছবি নেওয়া যায়নি');
+  }
+}
+
+List<String> diff(Map before, Map after) {
+  final out = <String>[];
+  Map byId(List? l) => {for (final x in l ?? []) x['id']: x};
+  final old = byId(before['agencies']), now = byId(after['agencies']);
+  for (final id in old.keys) { if (!now.containsKey(id)) out.add('${old[id]['name']} মোছা হয়েছে'); }
+  for (final a in now.values) {
+    final o = old[a['id']];
+    if (o == null) { out.add('${a['name']} যোগ হয়েছে'); continue; }
+    final om = byId(o['members']), nm = byId(a['members']);
+    for (final id in om.keys) { if (!nm.containsKey(id)) out.add('${a['name']}: ${om[id]['name']} মোছা হয়েছে'); }
+    for (final m in nm.values) {
+      final p = om[m['id']];
+      if (p == null) { out.add('${a['name']}: ${m['name']} যোগ হয়েছে'); }
+      else if (['name', 'code', 'phone', 'method', 'fixed'].any((k) => p[k] != m[k])) { out.add('${a['name']}: ${m['name']} (${p['phone']} → ${m['phone']}) বদলানো হয়েছে'); }
+    }
+    for (final month in (a['months'] as Map).keys) {
+      for (final x in (a['months'][month] as Map).entries) {
+        final e = x.value, p = o['months']?[month]?[x.key];
+        String state(Map v) => '${tk(total(v))} / ${tk(paidAmt(v))}${v['approved'] == true ? ' অনুমোদিত' : ''}';
+        if (p == null || state(p) != state(e)) out.add('${a['name']}: ${e['name']} $month: ${p == null ? '' : '${state(p)} → '}${state(e)}');
+      }
+    }
+    if ('${o['advances']}' != '${a['advances']}') out.add('${a['name']}: অগ্রিম বদলানো হয়েছে');
+  }
+  return out;
+}
+
+final unlocked = ValueNotifier(false);
+String hashed(String value, String salt) {
+  var h = utf8.encode('$salt:$value');
+  for (var i = 0; i < 20000; i++) { h = Uint8List.fromList(sha256.convert(h).bytes); }
+  return base64Encode(h);
+}
+
+// Covers the whole app until login. The pages underneath keep their state.
+class Lock extends StatefulWidget { final Widget child; const Lock(this.child, {super.key}); @override State<Lock> createState() => _Lock(); }
+class _Lock extends State<Lock> {
+  late final AppLifecycleListener life;
+  DateTime? left;
+  @override
+  void initState() {
+    super.initState();
+    life = AppLifecycleListener(onStateChange: (state) {
+      if (state == AppLifecycleState.paused) left = DateTime.now();
+      if (state == AppLifecycleState.resumed && left != null) {
+        if (DateTime.now().difference(left!).inSeconds > 60) unlocked.value = false;
+        left = null;
+      }
+    });
+  }
+  @override
+  void dispose() { life.dispose(); super.dispose(); }
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(valueListenable: unlocked, builder: (_, open, __) => Stack(children: [
+    Offstage(offstage: !open, child: widget.child),
+    if (!open) Overlay(initialEntries: [OverlayEntry(builder: (_) => const Gate())]),
+  ]));
+}
+
+class Gate extends StatefulWidget { const Gate({super.key}); @override State<Gate> createState() => _Gate(); }
+class _Gate extends State<Gate> {
+  final t = List.generate(4, (_) => TextEditingController());
+  bool reset = false;
+  String message = '';
+  int wrong = 0;
+  DateTime until = DateTime(2000);
+  bool? allowed;
+
+  @override
+  void initState() { super.initState(); check(); }
+
+  String get device {
+    var id = sp.getString('device');
+    if (id == null) {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      id = List.generate(12, (_) => chars[Random.secure().nextInt(chars.length)]).join();
+      sp.setString('device', id);
+    }
+    return id;
+  }
+
+  // Only the value true at devices/<id> in the database lets this phone in.
+  Future<void> check() async {
+    setState(() => allowed = null);
+    bool result;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final q = await client.getUrl(Uri.parse('$cloudUrl/devices/$device.json'));
+      final r = await q.close().timeout(const Duration(seconds: 10));
+      final body = await r.transform(utf8.decoder).join();
+      if (r.statusCode != 200) throw body;
+      result = jsonDecode(body) == true;
+      await sp.setBool('ok', result);
+      if (result) await sp.setString('okAt', DateTime.now().toIso8601String());
+    } catch (_) {
+      // offline: an approved phone keeps working for 7 days after the last successful check
+      final at = DateTime.tryParse(sp.getString('okAt') ?? '');
+      result = sp.getBool('ok') == true && at != null && DateTime.now().difference(at).inDays < 7;
+    } finally {
+      client.close();
+    }
+    if (mounted) setState(() => allowed = result);
+  }
+
+  Future<void> submit() async {
+    final saved = sp.getString('pass'), salt = sp.getString('salt') ?? '';
+    final name = t[0].text.trim(), pass = t[1].text, again = t[2].text, word = t[3].text.trim().toLowerCase();
+    if (DateTime.now().isBefore(until)) return setState(() => message = '৩০ সেকেন্ড পরে চেষ্টা করুন');
+    var ok = false;
+    if (saved == null || reset) {
+      final valid = name.isNotEmpty && pass.length >= 6 && pass == again && word.length >= 4;
+      if (!valid) return setState(() => message = 'সব ঘর ঠিকভাবে পূরণ করুন');
+      ok = saved == null || (name == sp.getString('user') && hashed(word, salt) == sp.getString('word'));
+      if (ok) {
+        final fresh = base64Encode(List.generate(16, (_) => Random.secure().nextInt(256)));
+        await sp.setString('salt', fresh);
+        await sp.setString('user', name);
+        await sp.setString('pass', hashed(pass, fresh));
+        await sp.setString('word', hashed(word, fresh));
+      }
+    } else {
+      ok = name == sp.getString('user') && hashed(pass, salt) == saved;
+    }
+    if (ok) { unlocked.value = true; return; }
+    if (++wrong >= 5) { wrong = 0; until = DateTime.now().add(const Duration(seconds: 30)); }
+    if (mounted) setState(() => message = 'তথ্য সঠিক নয়');
+  }
+
+  Widget box(int i, String title) => TextField(controller: t[i], obscureText: i > 0, decoration: InputDecoration(labelText: tr(title)));
+
+  @override
+  Widget build(BuildContext context) {
+    if (allowed == null) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (allowed == false) {
+      return Scaffold(body: SafeArea(child: ListView(padding: const EdgeInsets.all(28), children: [
+        Image.asset('assets/icon.png', height: 120),
+        const SizedBox(height: 24),
+        const Text('আপনার ডিভাইস আইডি', textAlign: TextAlign.center),
+        SelectableText(device, textAlign: TextAlign.center, style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold)),
+        TextButton.icon(icon: const Icon(Icons.copy), label: const Text('আইডি কপি করুন'), onPressed: () => Clipboard.setData(ClipboardData(text: device))),
+        const Text('এই ফোন এখনো অনুমোদিত নয়। ইন্টারনেট চালু রাখুন।', textAlign: TextAlign.center),
+        const SizedBox(height: 16),
+        FilledButton(onPressed: check, child: const Text('অনুমোদন যাচাই করুন')),
+      ])));
+    }
+    final register = sp.getString('pass') == null || reset;
+    return Scaffold(body: SafeArea(child: ListView(padding: const EdgeInsets.all(28), children: [
+      Image.asset('assets/icon.png', height: 120),
+      const SizedBox(height: 16),
+      const Text('Agency Management', textAlign: TextAlign.center, style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+      box(0, 'ইউজার নাম'), box(1, 'পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)'),
+      if (register) ...[box(2, 'পাসওয়ার্ড আবার দিন'), box(3, 'গোপন রিকভারি শব্দ')],
+      const SizedBox(height: 16),
+      Text(message, textAlign: TextAlign.center, style: const TextStyle(color: Colors.red)),
+      FilledButton(onPressed: submit, child: Text(register ? 'রেজিস্টার করুন' : 'লগইন')),
+      if (!register) TextButton(onPressed: () => setState(() { reset = true; message = ''; }), child: const Text('পাসওয়ার্ড ভুলে গেছেন?')),
+    ])));
+  }
 }
